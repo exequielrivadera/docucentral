@@ -95,6 +95,9 @@ def _crear_esquema(conn):
             actualizado_en TEXT NOT NULL
         )
     """)
+    # Perfil opcional por cuenta: compatible con cuentas personales y empresariales.
+    conn.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS nombre TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS apellido TEXT NOT NULL DEFAULT ''")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS instalaciones (
             id_instalacion TEXT PRIMARY KEY,
@@ -256,11 +259,22 @@ class SolicitudInstalacion(BaseModel):
     contrasena_cuenta: str = Field(min_length=8, max_length=256)
     # "auto" se conserva para compatibilidad con instalaciones anteriores.
     modo: str = "auto"
+    nombre: str = Field(default="", max_length=120)
+    apellido: str = Field(default="", max_length=120)
+
+
+class SolicitudPerfil(BaseModel):
+    correo: str = Field(min_length=3, max_length=254)
+    contrasena_cuenta: str = Field(min_length=8, max_length=256)
+
+
+class SolicitudActualizarPerfil(SolicitudPerfil):
+    nombre: str = Field(default="", max_length=120)
+    apellido: str = Field(default="", max_length=120)
 
 
 class SolicitudToken(BaseModel):
     id_instalacion: str
-    correo: str = ""
     proposito: str = "recuperación"
 
 
@@ -924,6 +938,45 @@ def validar_cuenta_activa(payload: SolicitudValidarCuenta):
     return {"ok": True, "validada": True}
 
 
+@app.post("/perfil/consultar")
+def consultar_perfil(payload: SolicitudPerfil):
+    correo = normalizar_correo(payload.correo)
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT nombre, apellido, verificado, hash_contrasena FROM cuentas WHERE correo=?",
+            (correo,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row or not row["verificado"] or not verificar_contrasena(payload.contrasena_cuenta, row["hash_contrasena"]):
+        raise HTTPException(status_code=401, detail="No se pudo validar la cuenta para consultar el perfil.")
+    return {"ok": True, "correo": correo, "nombre": row["nombre"] or "", "apellido": row["apellido"] or ""}
+
+
+@app.post("/perfil/actualizar")
+def actualizar_perfil(payload: SolicitudActualizarPerfil):
+    correo = normalizar_correo(payload.correo)
+    nombre = payload.nombre.strip()
+    apellido = payload.apellido.strip()
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT hash_contrasena, verificado FROM cuentas WHERE correo=?",
+            (correo,),
+        ).fetchone()
+        if not row or not row["verificado"] or not verificar_contrasena(payload.contrasena_cuenta, row["hash_contrasena"]):
+            raise HTTPException(status_code=401, detail="No se pudo validar la cuenta para modificar el perfil.")
+        conn.execute(
+            "UPDATE cuentas SET nombre=?, apellido=?, actualizado_en=? WHERE correo=?",
+            (nombre, apellido, datetime.now(timezone.utc).isoformat(), correo),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "correo": correo, "nombre": nombre, "apellido": apellido}
+
+
 @app.post("/registrar")
 def registrar(payload: SolicitudInstalacion):
     correo = normalizar_correo(payload.correo)
@@ -972,8 +1025,8 @@ def registrar(payload: SolicitudInstalacion):
                     raise HTTPException(status_code=409, detail="Esta cuenta fue eliminada. Para registrar nuevamente el correo, elegí explícitamente crear una cuenta nueva.")
             hash_password = hashear_contrasena(payload.contrasena_cuenta)
             conn.execute(
-                "INSERT INTO cuentas(correo, hash_contrasena, verificado, creado_en, actualizado_en) VALUES(?,?,0,?,?)",
-                (correo, hash_password, ahora, ahora),
+                "INSERT INTO cuentas(correo, hash_contrasena, verificado, creado_en, actualizado_en, nombre, apellido) VALUES(?,?,0,?,?,?,?)",
+                (correo, hash_password, ahora, ahora, payload.nombre.strip(), payload.apellido.strip()),
             )
             requiere_verificacion = True
             conn.execute(
@@ -1010,44 +1063,20 @@ def registrar(payload: SolicitudInstalacion):
 
 @app.post("/solicitar-recuperacion")
 def solicitar_recuperacion(payload: SolicitudToken):
-    """Solicita el código por correo y recupera el ID canónico si el registro local quedó desactualizado.
-
-    El correo no permite cambiar la contraseña por sí solo: el restablecimiento sigue
-    exigiendo el token de un solo uso enviado al correo verificado.
-    """
-    id_solicitado = payload.id_instalacion.strip()
-    correo_solicitado = normalizar_correo(payload.correo) if payload.correo.strip() else ""
     conn = db()
     try:
         row = conn.execute(
-            "SELECT i.id_instalacion, i.verificado, i.correo, c.verificado AS cuenta_verificada "
+            "SELECT i.verificado, i.correo, c.verificado AS cuenta_verificada "
             "FROM instalaciones i LEFT JOIN cuentas c ON c.correo=i.correo WHERE i.id_instalacion=?",
-            (id_solicitado,),
+            (payload.id_instalacion,),
         ).fetchone()
-
-        # Si el ID guardado en esta PC quedó viejo, buscamos una instalación verificada
-        # de la misma cuenta. Nunca se usa un correo sin verificar ni se omite el OTP.
-        if row is None and correo_solicitado:
-            row = conn.execute(
-                "SELECT i.id_instalacion, i.verificado, i.correo, c.verificado AS cuenta_verificada "
-                "FROM instalaciones i JOIN cuentas c ON c.correo=i.correo "
-                "WHERE lower(i.correo)=? AND i.verificado=1 AND c.verificado=1 "
-                "ORDER BY i.actualizado_en DESC LIMIT 1",
-                (correo_solicitado,),
-            ).fetchone()
     finally:
         conn.close()
-
     if not row:
-        raise HTTPException(status_code=404, detail="No encontramos una instalación verificada para esa cuenta.")
-    if correo_solicitado and normalizar_correo(row["correo"]) != correo_solicitado:
-        raise HTTPException(status_code=404, detail="La instalación no corresponde a la cuenta indicada.")
+        raise HTTPException(status_code=404, detail="Instalación no reconocida.")
     if not row["verificado"] or not row["cuenta_verificada"]:
         raise HTTPException(status_code=403, detail="El correo de la cuenta todavía no fue verificado.")
-
-    resultado = crear_y_enviar_token(row["id_instalacion"], "recuperación", row["correo"])
-    resultado["id_instalacion"] = row["id_instalacion"]
-    return resultado
+    return crear_y_enviar_token(payload.id_instalacion, "recuperación", row["correo"])
 
 
 @app.post("/restablecer-contrasena")
