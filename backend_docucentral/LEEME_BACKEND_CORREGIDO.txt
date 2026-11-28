@@ -1,0 +1,42 @@
+DOCUCENTRAL — BACKEND CORREGIDO
+27/11/2026
+
+CORRECCIÓN PRINCIPAL
+El ZIP recibido contenía la entrada `api\index.py` con una barra invertida en el
+nombre del archivo, en lugar de la ruta de carpetas `api/index.py`.
+Vercel necesita detectar la función Python dentro de la carpeta `api` con el
+nombre `index.py`. Se normalizó la estructura para que el archivo quede como:
+
+    api/index.py
+
+El archivo `vercel.json` conserva la reescritura de las rutas hacia `/api/index`.
+`api/index.py` importa la aplicación FastAPI desde `servidor_recuperacion.py`.
+
+RUTAS DE PERFIL
+El backend ya contenía estas rutas:
+- POST /perfil/consultar
+- POST /perfil/actualizar
+
+También conserva:
+- columnas `nombre` y `apellido` opcionales, agregadas mediante migración
+  PostgreSQL `ADD COLUMN IF NOT EXISTS`;
+- validación de correo y contraseña antes de consultar o actualizar;
+- campos de nombre y apellido opcionales en el registro;
+- compatibilidad con cuentas existentes.
+
+DESPLIEGUE
+1. Reemplazar el contenido del proyecto backend en el repositorio por el contenido
+   de este ZIP, conservando las variables de entorno ya configuradas en Vercel.
+2. Confirmar que `api/index.py` aparezca como archivo dentro de la carpeta `api`.
+3. Hacer commit y push o desplegar desde Vercel.
+4. Probar primero la documentación `/docs` y luego los endpoints de perfil desde
+   DocuCentral.
+
+VARIABLES DE ENTORNO
+No se incluyeron secretos. En Vercel deben seguir configuradas las variables que
+ya usa el servicio, especialmente DATABASE_URL y las credenciales SMTP.
+
+ACLARACIÓN SOBRE EL BOTÓN DE LA APLICACIÓN
+El texto del botón «Save»/«Guardar» pertenece al cliente de escritorio, no al
+backend. Este ZIP solo contiene el backend. Para que el botón diga exactamente
+«OK», hay que modificar `perfil_docucentral.py` en el proyecto de escritorio.

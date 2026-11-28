@@ -1,0 +1,21 @@
+DOCUCENTRAL — ENRUTAMIENTO FASTAPI EN VERCEL
+
+La versión que debe publicarse utiliza un único punto de entrada FastAPI:
+index.py en la raíz del proyecto backend. No debe existir una carpeta api/
+con otra función index.py para este mismo servicio.
+
+El archivo index.py importa:
+    from servidor_recuperacion import app
+
+Vercel detecta la instancia FastAPI `app` y entrega a ella las rutas HTTP,
+incluidos los métodos POST. No agregar una reescritura global hacia /api/index:
+esa configuración puede cambiar el path que recibe FastAPI o hacer que Vercel
+resuelva una función distinta.
+
+Estructura esperada en Root Directory:
+    index.py
+    servidor_recuperacion.py
+    requirements.txt
+    vercel.json
+
+El Root Directory del proyecto Vercel debe apuntar exactamente a esa carpeta.

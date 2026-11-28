@@ -1,0 +1,68 @@
+DOCUCENTRAL — BACKEND VERCEL CORREGIDO
+Fecha: 28/11/2026
+
+DIAGNÓSTICO CONFIRMADO
+La prueba real al dominio respondió:
+- GET / -> 200 OK (servicio activo).
+- POST /organizaciones/mi-organizacion -> 405 Method Not Allowed, Allow: GET.
+
+El código fuente de este paquete declara:
+    @app.post("/organizaciones/mi-organizacion")
+
+Por lo tanto, el dominio de producción NO está ejecutando esta versión de FastAPI
+para esa ruta. El problema está en el proyecto/despliegue/enrutamiento de Vercel,
+no en la conexión general a Internet ni en los datos de la organización.
+
+QUÉ SE CAMBIÓ EN ESTE PAQUETE
+- Se deja un único punto de entrada FastAPI: index.py en la raíz.
+- Se elimina la carpeta api/ que podía hacer que Vercel tratara el archivo como
+  una función aislada en vez de ejecutar la aplicación FastAPI completa.
+- Se conserva servidor_recuperacion.py con las rutas y la lógica existentes.
+- vercel.json no contiene reescrituras que alteren el método HTTP ni el path.
+- No se incluyen secretos ni archivos .env reales.
+
+PASOS DE PUBLICACIÓN — IMPORTANTE
+1. En Vercel, abrir el proyecto que tiene asignado el dominio docucentral.vercel.app.
+2. En Settings > Build and Deployment, establecer Root Directory en la carpeta
+   que contiene directamente index.py, servidor_recuperacion.py, requirements.txt
+   y vercel.json. Si se usa este ZIP como proyecto independiente, dejar Root
+   Directory en la raíz del proyecto (./).
+3. Reemplazar el contenido del repositorio/backend conectado por el contenido
+   de este paquete. No mezclarlo dentro de otra carpeta adicional.
+4. Confirmar que en la raíz de ese proyecto estén juntos:
+      index.py
+      servidor_recuperacion.py
+      requirements.txt
+      vercel.json
+5. Mantener las variables de entorno actuales de Vercel, especialmente
+   DATABASE_URL y las variables SMTP. NO borrarlas ni regenerarlas.
+6. Hacer commit y push o desplegar a Production desde el proyecto correcto.
+7. Esperar que el despliegue figure como Ready y confirmar que el dominio
+   docucentral.vercel.app está asignado a ESE despliegue.
+
+PRUEBAS DESPUÉS DEL DESPLIEGUE
+A) Documentación:
+   curl.exe -i https://docucentral.vercel.app/docs
+   Debe responder 200 OK (si /docs no fue deshabilitado).
+
+B) Confirmar que OpenAPI declara POST:
+   curl.exe -s https://docucentral.vercel.app/openapi.json |
+     Select-String -Pattern 'mi-organizacion'
+
+C) Probar método:
+   curl.exe -i -X POST `
+     "https://docucentral.vercel.app/organizaciones/mi-organizacion" `
+     -H "Content-Type: application/json" `
+     -H "Accept: application/json" `
+     -d "{}"
+
+   Resultado esperado: 422 Unprocessable Entity con campos faltantes en el BODY.
+   Un 405 con Allow: GET significa que el dominio sigue apuntando a una versión
+   que no es la FastAPI correcta.
+
+SEGURIDAD Y DATOS
+- No borrar ni recrear PostgreSQL.
+- No cambiar DATABASE_URL.
+- No ejecutar migraciones ni scripts de restauración para resolver este problema.
+- No crear otra organización.
+- Este paquete corrige la estructura de despliegue; no cambia los registros.

@@ -1,8 +1,7 @@
-"""Punto de entrada FastAPI para Vercel.
+"""Punto de entrada único de FastAPI para Vercel.
 
-Vercel detecta automáticamente una instancia llamada `app` en index.py
-ubicado en la raíz del proyecto. Las rutas se resuelven directamente por
-FastAPI, sin reescrituras que descarten el path solicitado.
+Vercel detecta la instancia `app` en este archivo. No se usa una función
+separada dentro de /api ni una reescritura que convierta las rutas POST en GET.
 """
 from servidor_recuperacion import app
 

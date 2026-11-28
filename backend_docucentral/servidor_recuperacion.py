@@ -129,6 +129,7 @@ def _crear_esquema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS oficinas (
         oficina_id TEXT PRIMARY KEY, organizacion_id TEXT NOT NULL REFERENCES organizaciones(organizacion_id),
         nombre TEXT NOT NULL, activa INTEGER NOT NULL DEFAULT 1, creada_en TEXT NOT NULL)""")
+    conn.execute("ALTER TABLE oficinas ADD COLUMN IF NOT EXISTS descripcion TEXT NOT NULL DEFAULT ''")
     conn.execute("""CREATE TABLE IF NOT EXISTS miembros_organizacion (
         organizacion_id TEXT NOT NULL REFERENCES organizaciones(organizacion_id), correo TEXT NOT NULL,
         rol TEXT NOT NULL DEFAULT 'miembro', activa INTEGER NOT NULL DEFAULT 1, creada_en TEXT NOT NULL,
@@ -350,8 +351,15 @@ class SolicitudOrgAdmin(BaseModel):
     organizacion_id: str = Field(default="", max_length=64)
 
 
+class SolicitudMiOrganizacion(BaseModel):
+    correo: str = Field(min_length=3, max_length=254)
+    contrasena_cuenta: str = Field(min_length=8, max_length=256)
+    id_instalacion: str = Field(min_length=16, max_length=128)
+
+
 class SolicitudCrearOficina(SolicitudOrgAdmin):
     nombre: str = Field(min_length=2, max_length=120)
+    descripcion: str = Field(default="", max_length=500)
 
 
 class SolicitudAsignarOficina(SolicitudOrgAdmin):
@@ -414,7 +422,7 @@ def _autenticar_instalacion_org(correo, contrasena, id_instalacion, permitir_rev
     return correo
 
 
-def _org_admin(conn, organizacion_id, correo):
+def _org_admin(conn, organizacion_id, correo, id_instalacion=None):
     row = conn.execute(
         "SELECT organizacion_id,nombre,max_instalaciones,activa FROM organizaciones WHERE organizacion_id=?",
         (organizacion_id,),
@@ -425,6 +433,19 @@ def _org_admin(conn, organizacion_id, correo):
     ).fetchone()
     if not row or not row["activa"] or not member or not member["activa"] or member["rol"] != "admin":
         raise HTTPException(status_code=403, detail="Se requiere un administrador activo de esta organización.")
+
+    # Si esta PC ya pertenece a otra organización, no puede ejecutar acciones
+    # administrativas sobre una organización distinta.
+    if id_instalacion:
+        vinculacion = conn.execute(
+            "SELECT organizacion_id,estado FROM instalaciones_organizacion WHERE id_instalacion=?",
+            (id_instalacion,),
+        ).fetchone()
+        if vinculacion and vinculacion["estado"] == "activa" and vinculacion["organizacion_id"] != organizacion_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Esta computadora está vinculada a otra organización y no puede administrar esta organización desde aquí."
+            )
     return row
 
 
@@ -441,6 +462,106 @@ def _org_lock(conn, organizacion_id):
         "SELECT organizacion_id,nombre,max_instalaciones,activa FROM organizaciones WHERE organizacion_id=? FOR UPDATE",
         (organizacion_id,),
     ).fetchone()
+
+
+@app.post("/organizaciones/mi-organizacion")
+def consultar_mi_organizacion(payload: SolicitudMiOrganizacion):
+    """Devuelve la organización asociada a la cuenta o a esta instalación, sin exponer JSON técnico al cliente."""
+    correo = _autenticar_instalacion_org(
+        payload.correo, payload.contrasena_cuenta, payload.id_instalacion,
+        permitir_revocada=True,
+    )
+    conn = db()
+    try:
+        # Prioridad: organización a la que esta instalación está vinculada.
+        fila = conn.execute(
+            """
+            SELECT o.organizacion_id,o.nombre,o.propietario_correo,o.max_instalaciones,o.activa,
+                   io.estado AS estado_instalacion,io.oficina_id,
+                   m.rol,m.activa AS miembro_activo
+            FROM instalaciones_organizacion io
+            JOIN organizaciones o ON o.organizacion_id=io.organizacion_id
+            LEFT JOIN miembros_organizacion m
+              ON m.organizacion_id=o.organizacion_id AND m.correo=?
+            WHERE io.id_instalacion=?
+            ORDER BY CASE WHEN io.estado='activa' THEN 0 ELSE 1 END
+            LIMIT 1
+            """,
+            (correo, payload.id_instalacion),
+        ).fetchone()
+
+        # Si esta PC no está vinculada, buscar una organización a la que pertenezca el correo.
+        if not fila:
+            fila = conn.execute(
+                """
+                SELECT o.organizacion_id,o.nombre,o.propietario_correo,o.max_instalaciones,o.activa,
+                       NULL AS estado_instalacion,NULL AS oficina_id,m.rol,m.activa AS miembro_activo
+                FROM organizaciones o
+                JOIN miembros_organizacion m ON m.organizacion_id=o.organizacion_id
+                WHERE m.correo=? AND m.activa=1
+                ORDER BY CASE WHEN o.propietario_correo=? THEN 0 ELSE 1 END,
+                         CASE WHEN m.rol='admin' THEN 0 ELSE 1 END,
+                         o.creada_en
+                LIMIT 1
+                """,
+                (correo, correo),
+            ).fetchone()
+
+        if not fila:
+            return {
+                "ok": True,
+                "existe_organizacion": False,
+                "vinculada": False,
+                "puede_administrar": False,
+                "organizacion": None,
+            }
+
+        org_id = fila["organizacion_id"]
+        cantidad = conn.execute(
+            "SELECT COUNT(*) AS n FROM instalaciones_organizacion WHERE organizacion_id=? AND estado='activa'",
+            (org_id,),
+        ).fetchone()
+        posicion = conn.execute(
+            """
+            SELECT numero_pc FROM (
+                SELECT id_instalacion,
+                       ROW_NUMBER() OVER (ORDER BY vinculada_en,id_instalacion) AS numero_pc
+                FROM instalaciones_organizacion
+                WHERE organizacion_id=? AND estado='activa'
+            ) AS ordenadas
+            WHERE id_instalacion=?
+            """,
+            (org_id, payload.id_instalacion),
+        ).fetchone()
+
+        vinculada = fila["estado_instalacion"] == "activa"
+        miembro_activo = bool(fila["miembro_activo"])
+        rol = fila["rol"] if miembro_activo and fila["rol"] else "sin_permisos"
+        puede_administrar = (
+            bool(fila["activa"]) and miembro_activo and rol == "admin"
+            and fila["estado_instalacion"] != "revocada"
+        )
+
+        return {
+            "ok": True,
+            "existe_organizacion": True,
+            "vinculada": vinculada,
+            "estado_instalacion": fila["estado_instalacion"],
+            "rol": rol,
+            "puede_administrar": puede_administrar,
+            "organizacion": {
+                "organizacion_id": org_id,
+                "nombre": fila["nombre"],
+                "correo_propietario": fila["propietario_correo"],
+                "max_instalaciones": int(fila["max_instalaciones"]),
+                "instalaciones_utilizadas": int(cantidad["n"]),
+                "pc_numero": int(posicion["numero_pc"]) if posicion else None,
+                "oficina_id": fila["oficina_id"],
+                "activa": bool(fila["activa"]),
+            },
+        }
+    finally:
+        conn.close()
 
 
 @app.post("/organizaciones/crear")
@@ -594,12 +715,16 @@ def crear_oficina(payload: SolicitudCrearOficina):
     conn = db()
     try:
         conn.execute("BEGIN")
-        _org_admin(conn, payload.organizacion_id, correo)
+        _org_admin(conn, payload.organizacion_id, correo, payload.id_instalacion)
+        nombre = payload.nombre.strip()
+        descripcion = payload.descripcion.strip()
+        if len(nombre) < 2:
+            raise HTTPException(status_code=422, detail="El nombre de la oficina debe tener al menos 2 caracteres.")
         conn.execute(
-            "INSERT INTO oficinas(oficina_id,organizacion_id,nombre,activa,creada_en) VALUES(?,?,?,1,?)",
-            (oficina_id, payload.organizacion_id, payload.nombre.strip(), ahora),
+            "INSERT INTO oficinas(oficina_id,organizacion_id,nombre,descripcion,activa,creada_en) VALUES(?,?,?,?,1,?)",
+            (oficina_id, payload.organizacion_id, nombre, descripcion, ahora),
         )
-        _org_event(conn, payload.organizacion_id, correo, payload.id_instalacion, "oficina_creada", payload.nombre.strip())
+        _org_event(conn, payload.organizacion_id, correo, payload.id_instalacion, "oficina_creada", nombre)
         conn.commit()
         return {"ok": True, "oficina_id": oficina_id, "nombre": payload.nombre.strip()}
     except HTTPException:
