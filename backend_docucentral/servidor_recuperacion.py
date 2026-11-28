@@ -1,4 +1,5 @@
 import hashlib
+import json
 import hmac
 import os
 import re
@@ -145,6 +146,22 @@ def _crear_esquema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS auditoria_organizacion (
         id BIGSERIAL PRIMARY KEY, organizacion_id TEXT NOT NULL, correo TEXT NOT NULL, id_instalacion TEXT NOT NULL,
         accion TEXT NOT NULL, detalle TEXT NOT NULL DEFAULT '', creado_en TEXT NOT NULL)""")
+    # Biblioteca compartida: solo metadatos en PostgreSQL; los PDF cifrados viven en R2.
+    conn.execute("""CREATE TABLE IF NOT EXISTS documentos_organizacion (
+        organizacion_id TEXT NOT NULL REFERENCES organizaciones(organizacion_id),
+        documento_id TEXT NOT NULL,
+        nombre TEXT NOT NULL,
+        storage_key TEXT NOT NULL UNIQUE,
+        sha256 TEXT NOT NULL,
+        tamano BIGINT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        estado TEXT NOT NULL DEFAULT 'pendiente',
+        creado_por TEXT NOT NULL,
+        creado_en TEXT NOT NULL,
+        actualizado_en TEXT NOT NULL,
+        PRIMARY KEY (organizacion_id, documento_id)
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_documentos_org_estado ON documentos_organizacion(organizacion_id,estado)")
     conn.commit()
 
 
@@ -357,6 +374,27 @@ class SolicitudMiOrganizacion(BaseModel):
     id_instalacion: str = Field(min_length=16, max_length=128)
 
 
+class SolicitudNubeOrganizacion(BaseModel):
+    correo: str = Field(min_length=3, max_length=254)
+    contrasena_cuenta: str = Field(min_length=8, max_length=256)
+    id_instalacion: str = Field(min_length=16, max_length=128)
+    organizacion_id: str = Field(min_length=8, max_length=128)
+
+
+class SolicitudNubeSubir(SolicitudNubeOrganizacion):
+    documento_id: str = Field(min_length=16, max_length=64)
+    nombre: str = Field(min_length=1, max_length=255)
+    sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    tamano: int = Field(gt=0, le=105000000)
+    metadata: dict = Field(default_factory=dict)
+
+
+class SolicitudNubeDocumento(SolicitudNubeOrganizacion):
+    documento_id: str = Field(min_length=16, max_length=64)
+
+
+
+
 class SolicitudCrearOficina(SolicitudOrgAdmin):
     nombre: str = Field(min_length=2, max_length=120)
     descripcion: str = Field(default="", max_length=500)
@@ -454,6 +492,208 @@ def _org_event(conn, org, correo, iid, accion, detalle=""):
         "INSERT INTO auditoria_organizacion(organizacion_id,correo,id_instalacion,accion,detalle,creado_en) VALUES(?,?,?,?,?,?)",
         (org, correo, iid, accion, detalle[:500], datetime.now(timezone.utc).isoformat()),
     )
+
+
+
+
+def _nube_org_context(payload):
+    """Autentica cuenta, instalación, membresía y vínculo activo a la organización."""
+    correo = _autenticar_instalacion_org(
+        payload.correo, payload.contrasena_cuenta, payload.id_instalacion
+    )
+    conn = db()
+    try:
+        row = conn.execute(
+            """
+            SELECT o.organizacion_id,o.activa,m.rol,m.activa AS miembro_activo,
+                   io.estado AS estado_instalacion
+            FROM instalaciones_organizacion io
+            JOIN organizaciones o ON o.organizacion_id=io.organizacion_id
+            JOIN miembros_organizacion m
+              ON m.organizacion_id=o.organizacion_id AND m.correo=?
+            WHERE io.id_instalacion=? AND io.organizacion_id=?
+            """,
+            (correo, payload.id_instalacion, payload.organizacion_id),
+        ).fetchone()
+        if (
+            not row or not row["activa"] or not row["miembro_activo"]
+            or row["estado_instalacion"] != "activa"
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Esta cuenta o computadora no tiene acceso activo a la biblioteca de esta organización."
+            )
+        return correo
+    finally:
+        conn.close()
+
+
+def _r2_client():
+    """Crea un cliente S3 compatible con Cloudflare R2; las credenciales nunca llegan al escritorio."""
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    bucket = os.getenv("R2_BUCKET_NAME", "").strip()
+    if not all((account_id, access_key, secret_key, bucket)):
+        raise HTTPException(
+            status_code=503,
+            detail="La biblioteca compartida todavía no está configurada en el servidor (faltan variables de Cloudflare R2)."
+        )
+    try:
+        import boto3
+        from botocore.config import Config
+        client = boto3.client(
+            "s3",
+            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name="auto",
+            config=Config(signature_version="s3v4", connect_timeout=10, read_timeout=30),
+        )
+        return client, bucket
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"No se pudo inicializar el almacenamiento de la biblioteca: {exc}")
+
+
+@app.post("/nube/organizacion/documentos/listar")
+def nube_org_listar(payload: SolicitudNubeOrganizacion):
+    correo = _nube_org_context(payload)
+    conn = db()
+    try:
+        rows = conn.execute(
+            """SELECT documento_id,nombre,sha256,tamano,metadata_json,creado_en,actualizado_en
+               FROM documentos_organizacion
+               WHERE organizacion_id=? AND estado='listo'
+               ORDER BY creado_en,documento_id""",
+            (payload.organizacion_id,),
+        ).fetchall()
+        documentos = []
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata_json"] or "{}")
+            except Exception:
+                metadata = {}
+            documentos.append({
+                "documento_id": row["documento_id"],
+                "nombre": row["nombre"],
+                "sha256": row["sha256"],
+                "tamano": int(row["tamano"]),
+                "metadata_json": metadata,
+                "creado_en": row["creado_en"],
+                "actualizado_en": row["actualizado_en"],
+            })
+        return {"ok": True, "organizacion_id": payload.organizacion_id, "documentos": documentos}
+    finally:
+        conn.close()
+
+
+@app.post("/nube/organizacion/documentos/subir-url")
+def nube_org_subir_url(payload: SolicitudNubeSubir):
+    correo = _nube_org_context(payload)
+    # Nombre seguro: nunca se utiliza como parte de la clave del objeto.
+    nombre = Path(payload.nombre).name.strip()[:255]
+    if not nombre.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="La biblioteca compartida solo admite archivos PDF.")
+    storage_key = f"organizaciones/{payload.organizacion_id}/documentos/{payload.documento_id}.dcsync"
+    client, bucket = _r2_client()
+    conn = db()
+    try:
+        existing = conn.execute(
+            "SELECT creado_por,estado FROM documentos_organizacion WHERE organizacion_id=? AND documento_id=?",
+            (payload.organizacion_id, payload.documento_id),
+        ).fetchone()
+        if existing and existing["estado"] == "listo":
+            raise HTTPException(status_code=409, detail="Este documento ya está publicado en la biblioteca compartida.")
+        now = datetime.now(timezone.utc).isoformat()
+        if existing:
+            conn.execute(
+                """UPDATE documentos_organizacion SET nombre=?,storage_key=?,sha256=?,tamano=?,
+                   metadata_json=?,estado='pendiente',actualizado_en=?
+                   WHERE organizacion_id=? AND documento_id=?""",
+                (nombre, storage_key, payload.sha256.lower(), payload.tamano,
+                 json.dumps(payload.metadata, ensure_ascii=False), now,
+                 payload.organizacion_id, payload.documento_id),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO documentos_organizacion
+                   (organizacion_id,documento_id,nombre,storage_key,sha256,tamano,metadata_json,
+                    estado,creado_por,creado_en,actualizado_en)
+                   VALUES(?,?,?,?,?,?,?,'pendiente',?,?,?)""",
+                (payload.organizacion_id, payload.documento_id, nombre, storage_key,
+                 payload.sha256.lower(), payload.tamano,
+                 json.dumps(payload.metadata, ensure_ascii=False), correo, now, now),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        url = client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": bucket, "Key": storage_key, "ContentType": "application/octet-stream",
+                    "Metadata": {"sha256": payload.sha256.lower()}},
+            ExpiresIn=900,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"No se pudo generar el enlace de subida: {exc}")
+    return {"ok": True, "url": url, "documento_id": payload.documento_id, "nombre": nombre}
+
+
+@app.post("/nube/organizacion/documentos/confirmar-subida")
+def nube_org_confirmar_subida(payload: SolicitudNubeDocumento):
+    _nube_org_context(payload)
+    conn = db()
+    try:
+        row = conn.execute(
+            """SELECT storage_key,sha256,tamano FROM documentos_organizacion
+               WHERE organizacion_id=? AND documento_id=? AND estado='pendiente'""",
+            (payload.organizacion_id, payload.documento_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="No se encontró una subida pendiente para este documento.")
+        client, bucket = _r2_client()
+        try:
+            head = client.head_object(Bucket=bucket, Key=row["storage_key"])
+        except Exception:
+            raise HTTPException(status_code=409, detail="El archivo todavía no llegó al almacenamiento. Reintentá la subida.")
+        metadata_sha = (head.get("Metadata") or {}).get("sha256", "").lower()
+        if int(head.get("ContentLength", 0)) != int(row["tamano"]) or metadata_sha != row["sha256"]:
+            raise HTTPException(status_code=409, detail="El archivo subido no coincide con el tamaño o la huella declarada.")
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """UPDATE documentos_organizacion SET estado='listo',actualizado_en=?
+               WHERE organizacion_id=? AND documento_id=?""",
+            (now, payload.organizacion_id, payload.documento_id),
+        )
+        conn.commit()
+        return {"ok": True, "documento_id": payload.documento_id, "estado": "listo"}
+    finally:
+        conn.close()
+
+
+@app.post("/nube/organizacion/documentos/descargar-url")
+def nube_org_descargar_url(payload: SolicitudNubeDocumento):
+    _nube_org_context(payload)
+    conn = db()
+    try:
+        row = conn.execute(
+            """SELECT nombre,storage_key,sha256,tamano FROM documentos_organizacion
+               WHERE organizacion_id=? AND documento_id=? AND estado='listo'""",
+            (payload.organizacion_id, payload.documento_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="El documento no existe en la biblioteca compartida.")
+        client, bucket = _r2_client()
+        try:
+            url = client.generate_presigned_url(
+                "get_object", Params={"Bucket": bucket, "Key": row["storage_key"]}, ExpiresIn=900
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"No se pudo generar el enlace de descarga: {exc}")
+        return {"ok": True, "url": url, "nombre": row["nombre"],
+                "sha256": row["sha256"], "tamano": int(row["tamano"])}
+    finally:
+        conn.close()
 
 
 def _org_lock(conn, organizacion_id):

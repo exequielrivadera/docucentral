@@ -1,4 +1,5 @@
 import sys
+import ctypes
 
 import re
 
@@ -9,6 +10,9 @@ import os
 import html
 import json
 import tempfile
+import shutil
+import hashlib
+import subprocess
 import uuid
 import urllib.request
 import urllib.error
@@ -71,13 +75,113 @@ from PySide6.QtWidgets import (
 
 )
 
-from PySide6.QtCore import Qt, QPoint, QTimer
+from PySide6.QtCore import Qt, QPoint, QTimer, QUrl, QSize
 
-from PySide6.QtGui import QPainter, QPolygon, QIcon, QPixmap
+from PySide6.QtGui import QPainter, QPolygon, QIcon, QPixmap, QDesktopServices
 
 from pypdf import PdfReader, PdfWriter
 from nucleo_seguridad import GestorSeguridad, ErrorSeguridad
 from gestion_organizacion import DialogoOrganizacion
+from sincronizacion_nube import DialogoSincronizacionNube
+from dialogos_codigos import DialogoCodigoSeguro
+from perfil_docucentral import DialogoPerfilDocuCentral, DialogoVerificarCuenta
+
+
+PULSO_WHATSAPP = "https://wa.me/5493804507584"
+PULSO_INSTAGRAM = "https://www.instagram.com/pulsodigital.lr/"
+PULSO_FACEBOOK = "https://www.facebook.com/people/Pulso-Digital-LR/61583352606803/"
+PULSO_LINKEDIN = "https://www.linkedin.com/in/claudio-exequiel-rivadera-308611377/"
+PULSO_GOOGLE = "https://www.google.com/maps/place/Pulso+Digital+LR+-+Servicio+T%C3%A9cnico+de+PC+e+Impresoras/@-29.4199925,-66.8472006,17z/data=!3m1!4b1!4m6!3m5!1s0x9427db9c2dbc7329:0x44eb988b37d756ab!8m2!3d-29.4199925!4d-66.8472006!16s%2Fg%2F11n3m7cgb_?entry=ttu&g_ep=EgoyMDI2MTEyMi4wIKXMDSoASAFQAw%3D%3D"
+
+
+def abrir_enlace_pulso(url):
+    QDesktopServices.openUrl(QUrl(url))
+
+
+def preguntar_si_no(parent, titulo, mensaje, botones=None, boton_predeterminado=None):
+    """Muestra una confirmación con botones en español y devuelve Yes/No de Qt."""
+    cuadro = QMessageBox(parent)
+    cuadro.setIcon(QMessageBox.Icon.Question)
+    cuadro.setWindowTitle(titulo)
+    cuadro.setText(mensaje)
+
+    boton_si = cuadro.addButton("Sí", QMessageBox.ButtonRole.AcceptRole)
+    boton_no = cuadro.addButton("No", QMessageBox.ButtonRole.RejectRole)
+
+    if boton_predeterminado == QMessageBox.StandardButton.Yes:
+        cuadro.setDefaultButton(boton_si)
+    else:
+        cuadro.setDefaultButton(boton_no)
+
+    cuadro.exec()
+    return (
+        QMessageBox.StandardButton.Yes
+        if cuadro.clickedButton() is boton_si
+        else QMessageBox.StandardButton.No
+    )
+
+
+class DialogoContactoPulso(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        aplicar_icono_docucentral(self)
+        self.setWindowTitle("Contacto y soporte | DocuCentral")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(10)
+
+        encabezado = QHBoxLayout()
+        encabezado.setSpacing(10)
+        logo = QLabel()
+        pix = QPixmap(str(ruta_recurso_img("pulsodigital_logo_blanco.png")))
+        if not pix.isNull():
+            logo.setPixmap(pix.scaled(
+                107, 107, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            ))
+            logo.setFixedSize(111, 111)
+            logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            encabezado.addWidget(logo)
+        titulo = QLabel("Contacto y soporte")
+        titulo.setStyleSheet("font-size: 18px; font-weight: 700; color: #ffffff;")
+        encabezado.addWidget(titulo)
+        encabezado.addStretch(1)
+        layout.addLayout(encabezado)
+
+        desc = QLabel(
+            "Desarrollo web, sistemas y soluciones digitales\n"
+            "Soporte y asistencia de DocuCentral"
+        )
+        desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        desc.setStyleSheet("color: #bdbdbd; padding: 5px 0 10px 0;")
+        layout.addWidget(desc)
+
+        enlaces = [
+            ("WhatsApp", "whatsapp.png", PULSO_WHATSAPP),
+            ("Instagram", "instagram.png", PULSO_INSTAGRAM),
+            ("Facebook", "facebook.png", PULSO_FACEBOOK),
+            ("LinkedIn", "linkedin.png", PULSO_LINKEDIN),
+            ("Opiniones en Google", "google.png", PULSO_GOOGLE),
+        ]
+        for texto, icono, url in enlaces:
+            boton = QPushButton(texto)
+            boton.setMinimumHeight(44)
+            boton.setIcon(QIcon(str(ruta_recurso_img(icono))))
+            boton.setIconSize(QSize(25, 25))
+            boton.setStyleSheet(
+                "QPushButton { text-align: left; padding: 7px 14px; "
+                "font-weight: 600; }"
+                "QPushButton:hover { border: 1px solid #777777; }"
+            )
+            boton.clicked.connect(
+                lambda checked=False, destino=url: abrir_enlace_pulso(destino)
+            )
+            layout.addWidget(boton)
+
+        cerrar = QPushButton("Cerrar")
+        cerrar.clicked.connect(self.accept)
+        layout.addWidget(cerrar)
 
 
 class ComboBoxVisible(QComboBox):
@@ -109,7 +213,13 @@ class ComboBoxVisible(QComboBox):
 class VentanaInicioDocuCentral(QDialog):
     """Pantalla inicial para vincular al cliente antes de abrir la biblioteca compartida."""
     def __init__(self, ventana_app, parent=None):
-        super().__init__(parent or ventana_app)
+        # La bienvenida debe ser una ventana superior independiente: si hereda
+        # como propietaria a la QMainWindow oculta, Windows puede omitir su botón
+        # en la barra de tareas hasta que se abra la biblioteca principal.
+        super().__init__(None)
+        self.setWindowFlags(Qt.WindowType.Window)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        aplicar_icono_docucentral(self)
         self.ventana_app = ventana_app
         self.accion = ""
         self.setWindowTitle("Bienvenido a DocuCentral")
@@ -172,6 +282,24 @@ class VentanaInicioDocuCentral(QDialog):
         salir.clicked.connect(self._salir)
         fila.addWidget(salir)
         principal.addLayout(fila)
+
+        atribucion = QHBoxLayout()
+        marca = QLabel("Diseñado y desarrollado por")
+        marca.setStyleSheet("color: #888888; font-size: 11px;")
+        atribucion.addStretch(1)
+        atribucion.addWidget(marca)
+        logo_pulso = QLabel()
+        pix_pulso = QPixmap(str(ruta_recurso_img("pulsodigital_logo_blanco.png")))
+        if not pix_pulso.isNull():
+            logo_pulso.setPixmap(pix_pulso.scaled(
+                161, 79, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            ))
+            logo_pulso.setFixedSize(161, 79)
+            logo_pulso.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        atribucion.addWidget(logo_pulso)
+        atribucion.addStretch(1)
+        principal.addLayout(atribucion)
         self._actualizar_estado()
 
     def _sesion_actual(self):
@@ -219,6 +347,7 @@ class DialogoDestinoCarpeta(QDialog):
     """Selector de destino para documentos marcados."""
     def __init__(self, parent=None):
         super().__init__(parent)
+        aplicar_icono_docucentral(self)
         self.setWindowTitle("Elegir carpeta de destino")
         self.setModal(True)
         self.resize(560, 430)
@@ -329,29 +458,69 @@ def ruta_recurso_img(nombre_archivo):
     return candidatos[0]
 
 
-# Logo cuadrado para iconos de ventanas y cuadros de advertencia.
+# Icono oficial de la aplicación. Se usa el ICO (no el PNG) para que Windows
+# reciba todas las resoluciones del icono en ventanas, Alt+Tab y barra de tareas.
+ICONO_DOCUCENTRAL_ICO = ruta_recurso_img("docucentral_logo.ico")
 LOGO_DOCUCENTRAL = ruta_recurso_img("docucentral_logo.png")
-# Logo completo para reemplazar el título de texto en la ventana principal.
 LOGO_DOCUCENTRAL_COMPLETO = ruta_recurso_img("docucentral_logoletras.png")
+
+
+def aplicar_icono_docucentral(ventana):
+    """Aplica el icono oficial a cada ventana Qt sin alterar sus flags."""
+    try:
+        ruta = ICONO_DOCUCENTRAL_ICO if ICONO_DOCUCENTRAL_ICO.is_file() else LOGO_DOCUCENTRAL
+        icono = QIcon(str(ruta))
+        if not icono.isNull():
+            ventana.setWindowIcon(icono)
+    except Exception:
+        # Un fallo de presentación del icono nunca debe impedir iniciar la app.
+        pass
+
+
+def configurar_identidad_windows():
+    """Registra una identidad estable para que Windows agrupe DocuCentral."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "PulsoDigital.DocuCentral"
+        )
+    except Exception:
+        pass
 
 
 CORREO_RECUPERACION_DOCUCENTRAL = "docucentrallr@gmail.com"
 
 
 
-DATA_DIR = BASE_DIR / "data"
+# Los datos persistentes no deben guardarse junto al ejecutable ni dentro de
+# _MEIPASS: PyInstaller puede usar una carpeta temporal y Windows puede impedir
+# escrituras en Program Files. Cada usuario de Windows conserva su perfil local.
+APPDATA_LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+DATA_DIR = APPDATA_LOCAL / "DocuCentral" / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+# Migración no destructiva de instalaciones anteriores que guardaban /data
+# junto al código. Nunca se sobrescribe el destino existente.
+def _migrar_datos_locales_anteriores():
+    if any(DATA_DIR.iterdir()):
+        return
+    candidatos = [BASE_DIR / "data"]
+    if getattr(sys, "frozen", False):
+        candidatos.append(Path(sys.executable).resolve().parent / "data")
+    for origen in candidatos:
+        try:
+            if origen.is_dir() and any(origen.iterdir()):
+                shutil.copytree(origen, DATA_DIR, dirs_exist_ok=True)
+                break
+        except OSError:
+            # La app puede continuar creando un perfil limpio si la carpeta
+            # anterior no es accesible; no se elimina ni modifica el origen.
+            continue
 
+_migrar_datos_locales_anteriores()
 
 DB_PATH = DATA_DIR / "documentia.db"
-
-
-
-DATA_DIR.mkdir(
-
-    exist_ok=True
-
-)
 
 
 
@@ -1692,6 +1861,7 @@ class DocuCentral(QMainWindow):
 
 
         super().__init__()
+        aplicar_icono_docucentral(self)
 
 
 
@@ -1748,14 +1918,27 @@ class DocuCentral(QMainWindow):
         # local: cambiar de cuenta nunca modifica la contraseña maestra ni el correo
         # de recuperación asociado a los PDF protegidos.
         menu_cuenta = self.menuBar().addMenu("Cuenta")
+        accion_mi_perfil = menu_cuenta.addAction("Mi perfil…")
+        accion_mi_perfil.triggered.connect(self._abrir_mi_perfil)
+        menu_cuenta.addSeparator()
         accion_cambiar_cuenta = menu_cuenta.addAction("Cerrar sesión / Cambiar cuenta…")
         accion_cambiar_cuenta.triggered.connect(self.cerrar_sesion_y_cambiar_cuenta)
         accion_eliminar_cuenta = menu_cuenta.addAction("Eliminar cuenta definitivamente…")
         accion_eliminar_cuenta.triggered.connect(self._eliminar_cuenta_desde_menu)
+        accion_sincronizar = menu_cuenta.addAction("Sincronizar biblioteca entre equipos…")
+        accion_sincronizar.triggered.connect(self._abrir_sincronizacion_nube)
         menu_cuenta.addSeparator()
         menu_organizacion = self.menuBar().addMenu("Organización")
         accion_organizacion = menu_organizacion.addAction("Organización y equipos…")
         accion_organizacion.triggered.connect(self._abrir_gestion_organizacion)
+
+        menu_ayuda = self.menuBar().addMenu("Ayuda")
+        accion_contacto = menu_ayuda.addAction("Contacto y soporte…")
+        accion_contacto.setIcon(QIcon(str(ruta_recurso_img("pulsodigital_logo_blanco.png"))))
+        accion_contacto.triggered.connect(self._mostrar_contacto_pulso)
+        accion_acerca = menu_ayuda.addAction("Acerca de DocuCentral…")
+        accion_acerca.triggered.connect(self._mostrar_acerca_docucentral)
+
         accion_salir = menu_cuenta.addAction("Salir de DocuCentral")
         accion_salir.triggered.connect(self.close)
 
@@ -1846,15 +2029,11 @@ class DocuCentral(QMainWindow):
 
 
 
-        descripcion = QLabel(
-
-            "Gestión inteligente de documentos"
-
-        )
+        self.etiqueta_saludo = QLabel("Gestión inteligente de documentos")
 
 
 
-        descripcion.setStyleSheet(
+        self.etiqueta_saludo.setStyleSheet(
 
             """
 
@@ -1878,7 +2057,7 @@ class DocuCentral(QMainWindow):
 
         layout_principal.addWidget(
 
-            descripcion
+            self.etiqueta_saludo
 
         )
 
@@ -2047,6 +2226,13 @@ class DocuCentral(QMainWindow):
         )
 
 
+        self.boton_importar_word = QPushButton(
+
+            "Importar Word"
+
+        )
+
+
         self.boton_agregar_pdf_carpeta = QPushButton(
 
             "Agregar PDF a carpeta"
@@ -2105,6 +2291,7 @@ class DocuCentral(QMainWindow):
         for boton in [
 
             self.boton_agregar_pdf,
+            self.boton_importar_word,
             self.boton_agregar_pdf_carpeta,
 
             self.boton_agregar_carpeta,
@@ -2132,6 +2319,13 @@ class DocuCentral(QMainWindow):
         layout_botones.addWidget(
 
             self.boton_agregar_pdf
+
+        )
+
+
+        layout_botones.addWidget(
+
+            self.boton_importar_word
 
         )
 
@@ -2900,6 +3094,22 @@ class DocuCentral(QMainWindow):
 
         )
 
+        pie_marca = QHBoxLayout()
+        pie_marca.addStretch(1)
+        pie_texto = QLabel("DocuCentral · Diseñado y desarrollado por")
+        pie_texto.setStyleSheet("color: #777777; font-size: 10px; padding: 4px 2px;")
+        pie_marca.addWidget(pie_texto)
+        logo_pie = QLabel()
+        pix_pie = QPixmap(str(ruta_recurso_img("pulsodigital_logo_blanco.png")))
+        if not pix_pie.isNull():
+            logo_pie.setPixmap(pix_pie.scaled(
+                161, 79, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            ))
+            logo_pie.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            pie_marca.addWidget(logo_pie)
+        layout_principal.addLayout(pie_marca)
+
 
 
         # ----------------------------------------------------
@@ -2913,6 +3123,12 @@ class DocuCentral(QMainWindow):
         self.boton_agregar_pdf.clicked.connect(
 
             self.agregar_pdf
+
+        )
+
+        self.boton_importar_word.clicked.connect(
+
+            self.importar_word_a_pdf
 
         )
 
@@ -2934,7 +3150,7 @@ class DocuCentral(QMainWindow):
 
         self.boton_actualizar.clicked.connect(
 
-            self.cargar_documentos
+            self._abrir_sincronizacion_nube
 
         )
 
@@ -3027,6 +3243,19 @@ class DocuCentral(QMainWindow):
     # ========================================================
 
 
+
+    def _mostrar_contacto_pulso(self):
+        DialogoContactoPulso(self).exec()
+
+    def _mostrar_acerca_docucentral(self):
+        QMessageBox.about(
+            self, "Acerca de DocuCentral",
+            "<h2>DocuCentral</h2>"
+            "<p>Biblioteca y gestión segura de documentos PDF.</p>"
+            "<p><b>Diseñado y desarrollado por Pulso Digital</b></p>"
+            "<p>Desarrollo web, sistemas y soluciones digitales.</p>"
+            "<p>Contacto y soporte: menú Ayuda → Contacto y soporte de Pulso Digital.</p>"
+        )
 
     def buscar_documentos(self):
 
@@ -3367,7 +3596,7 @@ class DocuCentral(QMainWindow):
         carpeta_id = self._carpeta_seleccionada_id()
         if carpeta_id in (None, -1):
             QMessageBox.information(self, "Carpeta", "Seleccioná una carpeta para eliminarla."); return
-        respuesta = QMessageBox.question(self, "Eliminar carpeta", "La carpeta y sus subcarpetas se eliminarán de DocuCentral.\n\nLos PDF físicos NO se eliminarán.\n\n¿Continuar?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        respuesta = preguntar_si_no(self, "Eliminar carpeta", "La carpeta y sus subcarpetas se eliminarán de DocuCentral.\n\nLos PDF físicos NO se eliminarán.\n\n¿Continuar?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if respuesta != QMessageBox.StandardButton.Yes: return
         conexion = conectar_db(); cursor = conexion.cursor()
         cursor.execute("UPDATE documentos SET carpeta_id=NULL WHERE carpeta_id=?", (carpeta_id,))
@@ -3417,6 +3646,288 @@ class DocuCentral(QMainWindow):
 
     def agregar_pdf_a_carpeta(self):
         self.agregar_documentos_marcados_a_carpeta()
+
+    def _rutas_libreoffice_portable(self):
+        """Devuelve ubicaciones posibles de la copia portable de LibreOffice."""
+        if getattr(sys, "frozen", False):
+            base = Path(sys.executable).resolve().parent
+        else:
+            base = Path(__file__).resolve().parent
+
+        raices = [
+            base / "tools" / "LibreOfficePortable",
+            base / "LibreOfficePortable",
+            Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+            / "DocuCentral" / "LibreOfficePortable",
+        ]
+        rutas = []
+        for raiz in raices:
+            rutas.append(raiz / "App" / "libreoffice" / "program" / "soffice.exe")
+            if raiz.is_dir():
+                rutas.extend(raiz.rglob("soffice.exe"))
+        # Elimina rutas duplicadas conservando el orden de prioridad.
+        return list(dict.fromkeys(rutas))
+
+    def _buscar_libreoffice(self):
+        """Prioriza la copia portable de DocuCentral y luego busca una instalación del sistema."""
+        for candidato in self._rutas_libreoffice_portable():
+            if candidato.is_file():
+                return str(candidato)
+
+        ejecutable = shutil.which("soffice") or shutil.which("libreoffice")
+        if ejecutable:
+            return ejecutable
+
+        if os.name == "nt":
+            candidatos = [
+                Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "LibreOffice" / "program" / "soffice.exe",
+                Path(os.environ.get("PROGRAMFILES(X86)", "C:/Program Files (x86)")) / "LibreOffice" / "program" / "soffice.exe",
+                Path(os.environ.get("PROGRAMW6432", "C:/Program Files")) / "LibreOffice" / "program" / "soffice.exe",
+            ]
+            for candidato in candidatos:
+                if candidato.is_file():
+                    return str(candidato)
+        return None
+
+    def _descargar_instalar_libreoffice_portable(self):
+        """Descarga y despliega LibreOffice Portable en el perfil local del usuario.
+
+        Se utiliza el instalador oficial de PortableApps en modo silencioso. No
+        modifica el registro ni requiere una instalación tradicional de Windows.
+        """
+        if os.name != "nt":
+            return None
+
+        url = (
+            "https://downloads.sourceforge.net/project/portableapps/"
+            "LibreOffice%20Portable/LibreOfficePortable_26.2.4_MultilingualStandard.paf.exe"
+        )
+        sha256_esperado = "4bde93374aef4409243505b20d16561a4628ac7591457dd01fc6e1ccf571ba65"
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        carpeta_docu = local_app_data / "DocuCentral"
+        destino = carpeta_docu / "LibreOfficePortable"
+        instalador = carpeta_docu / "LibreOfficePortable_26.2.4.paf.exe"
+        staging = carpeta_docu / "LibreOfficePortable_instalando"
+        ejecutable_esperado = destino / "App" / "libreoffice" / "program" / "soffice.exe"
+
+        if ejecutable_esperado.is_file():
+            return str(ejecutable_esperado)
+
+        carpeta_docu.mkdir(parents=True, exist_ok=True)
+        progreso = QProgressDialog(
+            "Descargando LibreOffice Portable (aprox. 213 MB)...",
+            "Cancelar", 0, 1000, self
+        )
+        progreso.setWindowTitle("Preparando conversor Word a PDF")
+        progreso.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progreso.setMinimumDuration(0)
+        progreso.setAutoClose(False)
+        progreso.setAutoReset(False)
+
+        try:
+            if not instalador.is_file():
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "DocuCentral/1.0 (LibreOffice Portable bootstrap)"}
+                )
+                digest = hashlib.sha256()
+                with urllib.request.urlopen(request, timeout=60) as respuesta:
+                    total = int(respuesta.headers.get("Content-Length") or 0)
+                    descargado = 0
+                    temporal = instalador.with_suffix(".download")
+                    with open(temporal, "wb") as archivo:
+                        while True:
+                            if progreso.wasCanceled():
+                                raise InterruptedError("Descarga cancelada por el usuario.")
+                            bloque = respuesta.read(1024 * 1024)
+                            if not bloque:
+                                break
+                            archivo.write(bloque)
+                            digest.update(bloque)
+                            descargado += len(bloque)
+                            if total:
+                                progreso.setValue(min(1000, int(descargado * 1000 / total)))
+                                progreso.setLabelText(
+                                    "Descargando LibreOffice Portable: "
+                                    f"{descargado / (1024 * 1024):.1f} de {total / (1024 * 1024):.1f} MB"
+                                )
+                            QApplication.processEvents()
+                    if digest.hexdigest().lower() != sha256_esperado:
+                        temporal.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            "La verificación de seguridad de la descarga no coincidió. "
+                            "No se ejecutó el archivo descargado."
+                        )
+                    temporal.replace(instalador)
+
+            progreso.setValue(1000)
+            progreso.setLabelText("Preparando LibreOffice Portable. Esto puede tardar unos minutos...")
+            QApplication.processEvents()
+
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            if destino.exists():
+                shutil.rmtree(destino, ignore_errors=True)
+            staging.mkdir(parents=True, exist_ok=True)
+
+            # El formato PAF de PortableApps admite instalación silenciosa en una carpeta elegida.
+            resultado = subprocess.run(
+                [str(instalador), "/S", f"/D={staging}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if resultado.returncode != 0:
+                raise RuntimeError("No se pudo desplegar LibreOffice Portable.")
+
+            posible = staging / "App" / "libreoffice" / "program" / "soffice.exe"
+            if not posible.is_file():
+                # Algunos instaladores PAF crean una subcarpeta con el nombre del producto.
+                encontrados = list(staging.glob("**/soffice.exe"))
+                posible = encontrados[0] if encontrados else posible
+            if not posible.is_file():
+                raise RuntimeError("La descarga se completó, pero no se encontró soffice.exe.")
+
+            # Conserva intacta la estructura creada por el instalador PortableApps.
+            # El buscador posterior admite tanto la ruta estándar como una subcarpeta adicional.
+            staging.replace(destino)
+
+            final = destino / "App" / "libreoffice" / "program" / "soffice.exe"
+            if not final.is_file():
+                encontrados = list(destino.glob("**/soffice.exe"))
+                if encontrados:
+                    final = encontrados[0]
+            if not final.is_file():
+                raise RuntimeError("No se pudo localizar el conversor después de prepararlo.")
+
+            progreso.close()
+            return str(final)
+
+        except InterruptedError:
+            QMessageBox.information(self, "Descarga cancelada", "No se descargó LibreOffice Portable.")
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "No se pudo preparar LibreOffice Portable",
+                "DocuCentral no pudo descargar o preparar el conversor. "
+                "Comprobá la conexión a Internet y volvé a intentarlo.\n\n"
+                f"Detalle: {str(exc)[:350]}"
+            )
+        finally:
+            progreso.close()
+        return None
+
+    def importar_word_a_pdf(self):
+        """Prepara el conversor en el primer uso y luego importa DOC/DOCX."""
+        # Primero se prepara el motor. Así, incluso si el usuario cancela el
+        # selector de archivos, el conversor queda listo para próximos usos.
+        libreoffice = self._buscar_libreoffice()
+        if not libreoffice:
+            respuesta = preguntar_si_no(
+                self,
+                "Preparar conversor Word a PDF",
+                "Esta computadora todavía no tiene el conversor portable de DocuCentral.\n\n"
+                "DocuCentral puede descargarlo y prepararlo automáticamente (aprox. 213 MB). "
+                "No se instalará LibreOffice en Windows. Esta preparación se realiza una sola vez "
+                "por computadora.\n\n¿Querés continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if respuesta != QMessageBox.StandardButton.Yes:
+                return
+            libreoffice = self._descargar_instalar_libreoffice_portable()
+            if not libreoffice:
+                return
+
+            QMessageBox.information(
+                self,
+                "Conversor instalado correctamente",
+                "¡El conversor de Word a PDF ya está listo!\n\n"
+                "Ya podés importar documentos Word. DocuCentral conservará el conversor "
+                "en esta computadora para futuros usos, sin volver a descargarlo.\n\n"
+                "Ahora podés seleccionar los archivos .doc o .docx que quieras importar.",
+            )
+
+        rutas, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Seleccionar documentos Word",
+            "",
+            "Documentos Word (*.doc *.docx)"
+        )
+        if not rutas:
+            return
+
+        convertidos = []
+        errores = []
+
+        for ruta in rutas:
+            origen = Path(ruta)
+            try:
+                with tempfile.TemporaryDirectory(prefix="docucentral_word_") as temporal:
+                    carpeta_temporal = Path(temporal)
+                    perfil = carpeta_temporal / "perfil_libreoffice"
+                    perfil.mkdir(parents=True, exist_ok=True)
+                    comando = [
+                        libreoffice,
+                        "--headless",
+                        f"-env:UserInstallation={perfil.as_uri()}",
+                        "--convert-to",
+                        "pdf",
+                        "--outdir",
+                        str(carpeta_temporal),
+                        str(origen),
+                    ]
+                    resultado = subprocess.run(
+                        comando,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=180,
+                        check=False,
+                    )
+
+                    pdf_generado = carpeta_temporal / f"{origen.stem}.pdf"
+                    if resultado.returncode != 0 or not pdf_generado.is_file():
+                        detalle = (resultado.stderr or resultado.stdout or "").strip()
+                        errores.append(
+                            f"{origen.name}: no se pudo convertir."
+                            + (f" {detalle[:250]}" if detalle else "")
+                        )
+                        continue
+
+                    # El PDF se guarda junto al Word original, no en una carpeta temporal.
+                    # Si ya existe, se genera otro nombre para no sobrescribir documentos.
+                    destino_pdf = origen.with_name(f"{origen.stem}.pdf")
+                    if destino_pdf.exists():
+                        numero = 1
+                        while True:
+                            sufijo = " (convertido)" if numero == 1 else f" (convertido {numero})"
+                            candidato = origen.with_name(f"{origen.stem}{sufijo}.pdf")
+                            if not candidato.exists():
+                                destino_pdf = candidato
+                                break
+                            numero += 1
+
+                    shutil.copy2(pdf_generado, destino_pdf)
+                    convertidos.append(destino_pdf)
+
+            except subprocess.TimeoutExpired:
+                errores.append(f"{origen.name}: la conversión superó el tiempo máximo de espera.")
+            except Exception as exc:
+                errores.append(f"{origen.name}: no se pudo convertir ({exc}).")
+
+        if convertidos:
+            # Reutiliza la importación existente: lectura, resumen, metadatos y biblioteca.
+            self.procesar_documentos(convertidos)
+
+        if errores:
+            QMessageBox.warning(
+                self,
+                "Conversión de documentos Word",
+                "Algunos documentos no pudieron convertirse:\n\n" + "\n".join(errores[:12])
+            )
 
     def agregar_pdf(self):
 
@@ -3842,11 +4353,13 @@ class DocuCentral(QMainWindow):
 
                         resumen,
 
-                        sensible
+                        sensible,
+
+                        carpeta_id
 
                     )
 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                     """,
 
@@ -4935,7 +5448,7 @@ class DocuCentral(QMainWindow):
 
 
 
-        respuesta = QMessageBox.question(
+        respuesta = preguntar_si_no(
 
             self,
 
@@ -4974,7 +5487,7 @@ class DocuCentral(QMainWindow):
         if not self.pedir_contrasena_maestra("Autorizar eliminación de documentos"):
             return
 
-        respuesta_final = QMessageBox.question(
+        respuesta_final = preguntar_si_no(
             self,
             "Confirmación final",
             "La contraseña fue aceptada. ¿Confirmás eliminar estos documentos de la biblioteca?",
@@ -5101,6 +5614,23 @@ class DocuCentral(QMainWindow):
     # SEGURIDAD Y RECUPERACIÓN
     # ========================================================
 
+    def _abrir_sincronizacion_nube(self):
+        """Sincroniza la biblioteca compartida de la organización con equipos autorizados."""
+        try:
+            correo = (self.correo_cuenta_activa or self.seguridad.correo or "").strip().lower()
+            cuentas = self._leer_json_local(self._ruta_cuentas_instalacion(), {})
+            id_instalacion = cuentas.get(correo)
+            if not isinstance(id_instalacion, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", id_instalacion):
+                if correo == (self.seguridad.correo or "").strip().lower():
+                    id_instalacion = self.seguridad.id_instalacion
+            if not isinstance(id_instalacion, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", id_instalacion or ""):
+                raise ErrorSeguridad("No se encontró el ID de instalación de la cuenta activa. Cerrá sesión e ingresá nuevamente.")
+            dialogo = DialogoSincronizacionNube(self, DATA_DIR, DB_PATH, self.seguridad, correo, id_instalacion)
+            dialogo.exec()
+            self.cargar_documentos()
+        except Exception as exc:
+            QMessageBox.critical(self, "Sincronización de biblioteca", f"No se pudo abrir la sincronización.\n\n{exc}")
+
     def _abrir_gestion_organizacion(self):
         """Abre el panel de organización, licencias y vinculación de equipos."""
         try:
@@ -5182,7 +5712,7 @@ class DocuCentral(QMainWindow):
                 "con esta primera configuración y no cambia al cambiar de usuario."
             )
 
-        respuesta = QMessageBox.question(
+        respuesta = preguntar_si_no(
             self,
             titulo,
             mensaje + "\n\n¿Querés continuar con el registro?",
@@ -5222,6 +5752,12 @@ class DocuCentral(QMainWindow):
 
         correo = QLineEdit(self.seguridad.correo if migracion and self.seguridad.correo != CORREO_RECUPERACION_DOCUCENTRAL else "")
         correo.setPlaceholderText("tunombre@correo.com")
+        nombre_perfil = QLineEdit()
+        nombre_perfil.setMaxLength(120)
+        nombre_perfil.setPlaceholderText("Opcional; puede ser el nombre de una empresa")
+        apellido_perfil = QLineEdit()
+        apellido_perfil.setMaxLength(120)
+        apellido_perfil.setPlaceholderText("Opcional")
 
         contrasena_cuenta = QLineEdit()
         contrasena_cuenta.setEchoMode(QLineEdit.EchoMode.Password)
@@ -5231,6 +5767,9 @@ class DocuCentral(QMainWindow):
         confirmar_cuenta.setEchoMode(QLineEdit.EchoMode.Password)
 
         layout.addRow("Correo base:", correo)
+        if not migracion:
+            layout.addRow("Nombre (opcional):", nombre_perfil)
+            layout.addRow("Apellido (opcional):", apellido_perfil)
         layout.addRow("Contraseña de la cuenta:", contrasena_cuenta)
         layout.addRow("Confirmar contraseña de cuenta:", confirmar_cuenta)
 
@@ -5289,6 +5828,8 @@ class DocuCentral(QMainWindow):
                     "id_instalacion": id_instalacion,
                     "correo": mail,
                     "contrasena_cuenta": pwd_cuenta,
+                    "nombre": nombre_perfil.text().strip() if not migracion else "",
+                    "apellido": apellido_perfil.text().strip() if not migracion else "",
                 },
             )
         except ErrorSeguridad as exc:
@@ -5370,15 +5911,20 @@ class DocuCentral(QMainWindow):
                 f"La instalación quedó asociada a {mail}.\n\nLa contraseña de esta cuenta ya autoriza las acciones sensibles. La clave de seguridad existente y las contraseñas reales de los PDF no se modificaron.",
             )
         else:
-            QMessageBox.information(
+            dialogo_codigo = DialogoCodigoSeguro(
                 self,
-                "Registro completado",
-                f"La cuenta quedó registrada y verificada: {mail}\n\n"
-                "La contraseña de esta cuenta autoriza las operaciones sensibles de DocuCentral. "
-                "Cada PDF mantiene su contraseña real independiente.\n\n"
-                "GUARDÁ ESTE CÓDIGO DE RECUPERACIÓN DE EMERGENCIA EN UN LUGAR SEGURO:\n\n"
-                f"{codigo_recuperacion}\n\n"
-                "No se volverá a mostrar. Te servirá como alternativa si no podés recuperar la clave desde Windows.",
+                "Código de recuperación de emergencia",
+                codigo_recuperacion,
+                mensaje=(
+                    f"La cuenta quedó registrada y verificada: {mail}. "
+                    "Este código permite recuperar la clave local si Windows no puede hacerlo automáticamente. "
+                    "No se volverá a mostrar."
+                ),
+            )
+            dialogo_codigo.exec()
+        if not migracion:
+            self._guardar_perfil_local(
+                mail, nombre_perfil.text().strip(), apellido_perfil.text().strip()
             )
         return True
 
@@ -5414,6 +5960,57 @@ class DocuCentral(QMainWindow):
                 pass
             raise ErrorSeguridad(f"No se pudo guardar la sesión local de DocuCentral: {exc}") from exc
 
+    def _ruta_perfiles_locales(self):
+        return DATA_DIR / "perfiles_cuenta.json"
+
+    def _leer_perfiles_locales(self):
+        return self._leer_json_local(self._ruta_perfiles_locales(), {})
+
+    def _guardar_perfil_local(self, correo, nombre="", apellido=""):
+        correo = (correo or "").strip().lower()
+        perfiles = self._leer_perfiles_locales()
+        perfiles[correo] = {
+            "nombre": (nombre or "").strip(),
+            "apellido": (apellido or "").strip(),
+        }
+        self._guardar_json_local(self._ruta_perfiles_locales(), perfiles)
+
+    def _actualizar_identidad_visible(self):
+        sesion = self._leer_json_local(self._ruta_sesion_cuenta(), {})
+        correo = str(sesion.get("correo", "")).strip().lower() if sesion.get("activa") else ""
+        perfil = self._leer_perfiles_locales().get(correo, {}) if correo else {}
+        nombre = " ".join(x for x in (
+            str(perfil.get("nombre", "")).strip(),
+            str(perfil.get("apellido", "")).strip(),
+        ) if x)
+        identidad = nombre or correo or "Gestión inteligente de documentos"
+        self.setWindowTitle(f"DocuCentral — {identidad}")
+        if hasattr(self, "etiqueta_saludo"):
+            self.etiqueta_saludo.setText(
+                f"Bienvenido/a, {nombre}" if nombre else
+                (f"Cuenta: {correo}" if correo else "Gestión inteligente de documentos")
+            )
+
+    def _abrir_mi_perfil(self):
+        sesion = self._leer_json_local(self._ruta_sesion_cuenta(), {})
+        correo = str(sesion.get("correo", "")).strip().lower() if sesion.get("activa") else ""
+        if not correo:
+            QMessageBox.information(self, "Mi perfil", "Primero iniciá sesión en DocuCentral.")
+            return
+        verificacion = DialogoVerificarCuenta(correo, self)
+        if verificacion.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        dialogo = DialogoPerfilDocuCentral(
+            self, correo, verificacion.contrasena, self
+        )
+        # La consulta se ejecuta antes de abrir el editor. Si falla (contraseña
+        # incorrecta, endpoint ausente o error de red), se informa claramente y
+        # no se deja una ventana vacía ni se cierra silenciosamente.
+        if not dialogo.cargar():
+            return
+        dialogo.exec()
+
     def _guardar_sesion_cuenta(self, correo, activa=True):
         correo = (correo or "").strip().lower()
         self._guardar_json_local(
@@ -5421,10 +6018,7 @@ class DocuCentral(QMainWindow):
             {"correo": correo, "activa": bool(activa), "actualizada_en": datetime.now().isoformat()},
         )
         self.correo_cuenta_activa = correo if activa else ""
-        if activa:
-            self.setWindowTitle(f"DocuCentral — {correo}")
-        else:
-            self.setWindowTitle("DocuCentral")
+        self._actualizar_identidad_visible()
 
     def asegurar_sesion_cuenta(self):
         """Mantiene la sesión de usuario aparte de la clave maestra y su recuperación."""
@@ -5433,7 +6027,7 @@ class DocuCentral(QMainWindow):
             sesion = self._leer_json_local(ruta, {})
             if sesion.get("activa") and sesion.get("correo"):
                 self.correo_cuenta_activa = sesion["correo"].strip().lower()
-                self.setWindowTitle(f"DocuCentral — {self.correo_cuenta_activa}")
+                self._actualizar_identidad_visible()
                 return True
             # Si existe una sesión cerrada, no se reactiva automáticamente la cuenta anterior.
             return self.autenticar_cuenta()
@@ -5580,7 +6174,12 @@ class DocuCentral(QMainWindow):
 
     def autenticar_cuenta(self, correo_sugerido=""):
         """Inicia o registra una cuenta sin modificar la configuración de seguridad de los PDF."""
-        dialogo = QDialog(self)
+        # El formulario de ingreso/registro también debe ser una ventana
+        # superior independiente y visible en la barra de tareas de Windows.
+        dialogo = QDialog(None)
+        dialogo.setWindowFlags(Qt.WindowType.Window)
+        dialogo.setWindowModality(Qt.WindowModality.ApplicationModal)
+        aplicar_icono_docucentral(dialogo)
         dialogo.setWindowTitle("Ingresar o crear cuenta de DocuCentral")
         dialogo.setMinimumWidth(500)
         layout = QFormLayout(dialogo)
@@ -5601,16 +6200,33 @@ class DocuCentral(QMainWindow):
 
         correo = QLineEdit(correo_sugerido or "")
         correo.setPlaceholderText("tunombre@correo.com")
+        nombre_perfil = QLineEdit()
+        nombre_perfil.setMaxLength(120)
+        nombre_perfil.setPlaceholderText("Opcional; también puede ser una empresa")
+        apellido_perfil = QLineEdit()
+        apellido_perfil.setMaxLength(120)
+        apellido_perfil.setPlaceholderText("Opcional")
         contrasena = QLineEdit()
         contrasena.setEchoMode(QLineEdit.EchoMode.Password)
         contrasena.setPlaceholderText("Mínimo 8 caracteres")
         confirmar = QLineEdit()
         confirmar.setEchoMode(QLineEdit.EchoMode.Password)
+        etiqueta_nombre_perfil = QLabel("Nombre (opcional):")
+        etiqueta_apellido_perfil = QLabel("Apellido (opcional):")
         layout.addRow("Correo de la cuenta:", correo)
+        layout.addRow(etiqueta_nombre_perfil, nombre_perfil)
+        layout.addRow(etiqueta_apellido_perfil, apellido_perfil)
         layout.addRow("Contraseña de la cuenta:", contrasena)
-        fila_confirmar = layout.addRow("Confirmar contraseña:", confirmar)
+        layout.addRow("Confirmar contraseña:", confirmar)
+
         def actualizar_modo(indice):
             crear = modo.currentData() == "crear"
+            # Ocultar/mostrar directamente los widgets de cada fila. No se
+            # utiliza el retorno de addRow(), que en PySide6 es None.
+            etiqueta_nombre_perfil.setVisible(crear)
+            nombre_perfil.setVisible(crear)
+            etiqueta_apellido_perfil.setVisible(crear)
+            apellido_perfil.setVisible(crear)
             confirmar.setVisible(crear)
             for i in range(layout.rowCount()):
                 etiqueta = layout.itemAt(i, QFormLayout.ItemRole.LabelRole)
@@ -5672,7 +6288,14 @@ class DocuCentral(QMainWindow):
         try:
             respuesta = self._api_post(
                 "/registrar",
-                {"id_instalacion": id_instalacion_cuenta, "correo": mail, "contrasena_cuenta": pwd, "modo": modo_acceso},
+                {
+                    "id_instalacion": id_instalacion_cuenta,
+                    "correo": mail,
+                    "contrasena_cuenta": pwd,
+                    "modo": modo_acceso,
+                    "nombre": nombre_perfil.text().strip() if modo_acceso == "crear" else "",
+                    "apellido": apellido_perfil.text().strip() if modo_acceso == "crear" else "",
+                },
             )
             if respuesta.get("requiere_verificacion", False):
                 token, ok = QInputDialog.getText(
@@ -5730,10 +6353,30 @@ class DocuCentral(QMainWindow):
                 pass
 
         self._guardar_sesion_cuenta(mail, True)
+        try:
+            perfil = self._api_post(
+                "/perfil/consultar",
+                {"correo": mail, "contrasena_cuenta": pwd},
+            )
+            self._guardar_perfil_local(
+                mail, perfil.get("nombre", ""), perfil.get("apellido", "")
+            )
+            self._actualizar_identidad_visible()
+        except ErrorSeguridad:
+            # El inicio de sesión sigue siendo compatible mientras se despliega
+            # la versión del backend que incorpora perfiles opcionales.
+            if modo_acceso == "crear":
+                self._guardar_perfil_local(
+                    mail, nombre_perfil.text(), apellido_perfil.text()
+                )
+                self._actualizar_identidad_visible()
 
-        QMessageBox.information(
-            self, "Cuenta activa",
-            f"Sesión iniciada como {mail}.\n\nLa biblioteca sigue compartida. Esta contraseña autoriza las acciones sensibles de DocuCentral; cada PDF mantiene su contraseña real. El correo de recuperación de la seguridad local no se cambia al cambiar de cuenta.",
+        # Confirmación integrada en la ventana principal: evita una ventana
+        # modal adicional después de iniciar sesión.
+        self.statusBar().showMessage(
+            f"Sesión iniciada como {mail}. La biblioteca sigue compartida; "
+            "cada PDF conserva su contraseña y su configuración de seguridad.",
+            12000,
         )
         return True
 
@@ -5875,7 +6518,7 @@ class DocuCentral(QMainWindow):
             except ErrorSeguridad as exc:
                 QMessageBox.warning(self, "Quitar usuario", str(exc))
                 return False
-            respuesta = QMessageBox.question(
+            respuesta = preguntar_si_no(
                 self,
                 "Quitar usuario de esta computadora",
                 "¿Querés quitar el vínculo local de este usuario?\n\n"
@@ -5916,7 +6559,7 @@ class DocuCentral(QMainWindow):
         return True
 
     def cerrar_sesion_y_cambiar_cuenta(self):
-        respuesta = QMessageBox.question(
+        respuesta = preguntar_si_no(
             self,
             "Cerrar sesión",
             "¿Querés cerrar la sesión actual e ingresar con otra cuenta?\n\nLos PDF y las carpetas locales no se borrarán. La seguridad y recuperación de los PDF permanecerán sin cambios.",
@@ -6472,7 +7115,7 @@ class DocuCentral(QMainWindow):
                     destino.parent.mkdir(parents=True, exist_ok=True)
 
                     if destino.exists():
-                        respuesta = QMessageBox.question(
+                        respuesta = preguntar_si_no(
                             self,
                             "Archivo existente",
                             f"El PDF original ya existe en:\n{destino}\n\n"
@@ -7371,10 +8014,16 @@ def main():
     inicializar_base_datos()
     actualizar_estructura_base_datos()
 
+    # Debe establecerse antes de crear QApplication para que Windows identifique
+    # correctamente el proceso y agrupe sus ventanas bajo DocuCentral.
+    configurar_identidad_windows()
     app = QApplication(sys.argv)
-    pixmap_icono = QPixmap(str(LOGO_DOCUCENTRAL))
-    if not pixmap_icono.isNull():
-        app.setWindowIcon(QIcon(pixmap_icono))
+    app.setApplicationName("DocuCentral")
+    icono_app = QIcon(str(ICONO_DOCUCENTRAL_ICO))
+    if icono_app.isNull():
+        icono_app = QIcon(str(LOGO_DOCUCENTRAL))
+    if not icono_app.isNull():
+        app.setWindowIcon(icono_app)
     aplicar_estilo_oscuro(app)
 
     ventana = DocuCentral()
@@ -7435,7 +8084,9 @@ def main():
                     continue
             break
 
-    ventana.show()
+    # La ventana principal se abre maximizada tras completar el acceso.
+    aplicar_icono_docucentral(ventana)
+    ventana.showMaximized()
     sys.exit(app.exec())
 
 

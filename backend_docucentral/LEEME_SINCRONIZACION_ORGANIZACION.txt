@@ -1,0 +1,17 @@
+BACKEND — BIBLIOTECA COMPARTIDA POR ORGANIZACIÓN
+
+Se agregaron rutas:
+- POST /nube/organizacion/documentos/listar
+- POST /nube/organizacion/documentos/subir-url
+- POST /nube/organizacion/documentos/confirmar-subida
+- POST /nube/organizacion/documentos/descargar-url
+
+Todas las rutas exigen cuenta verificada, instalación verificada y activa,
+vínculo activo de la instalación a la organización indicada y membresía activa.
+
+El backend usa Cloudflare R2 con boto3. Configurar en Vercel:
+R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME.
+
+La tabla documentos_organizacion se crea mediante _crear_esquema de forma
+idempotente. Los PDF no se guardan en PostgreSQL: se almacenan cifrados en R2.
+No cambiar el Root Directory: debe seguir siendo backend_docucentral.
